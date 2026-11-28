@@ -101,8 +101,9 @@ async function startInstance(instanceName) {
       }
 
       if (connection === 'close') {
-        const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-        const errorMessage = lastDisconnect?.error?.message;
+        const error = lastDisconnect?.error;
+        const statusCode = error?.output?.statusCode;
+        const errorMessage = error?.message;
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.connectionClosed;
 
         setConnectionState(key, {
