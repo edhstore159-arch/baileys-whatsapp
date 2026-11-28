@@ -16,7 +16,7 @@ const instances = new Map();
 const qrCodes = new Map();
 const connectionStates = new Map();
 
-// Logger
+// Logger - configuração simples para evitar erro de custom levels
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
 // Helpers
