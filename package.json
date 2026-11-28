@@ -1,0 +1,22 @@
+{
+  "name": "baileys-whatsapp-server",
+  "version": "1.0.0",
+  "description": "Baileys WhatsApp server for LegalFlow - multi-instance support",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.5",
+    "express": "^4.19.2",
+    "pino": "^9.3.2",
+    "pino-pretty": "^11.2.1",
+    "qrcode-terminal": "^0.12.0",
+    "@hapi/boom": "^10.0.1"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

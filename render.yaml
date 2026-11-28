@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: baileys-whatsapp
+    env: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 3000
+      - key: LOG_LEVEL
+        value: info
+      - key: INSTANCE_PREFIX
+        value: legalflow
+    autoDeploy: true

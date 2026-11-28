@@ -1,0 +1,357 @@
+import express from 'express';
+import { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import { Boom } from '@hapi/boom';
+import qrcode from 'qrcode-terminal';
+import pino from 'pino';
+
+const app = express();
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+const PORT = process.env.PORT || 3000;
+const INSTANCE_PREFIX = process.env.INSTANCE_PREFIX || 'legalflow';
+
+// Armazenamento em memória das instâncias
+const instances = new Map();
+const qrCodes = new Map();
+const connectionStates = new Map();
+
+// Logger
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+// Helpers
+function getInstanceKey(instanceName) {
+  return `${INSTANCE_PREFIX}-${instanceName}`;
+}
+
+function setConnectionState(instance, state) {
+  connectionStates.set(instance, { ...connectionStates.get(instance), ...state, updatedAt: Date.now() });
+}
+
+function getConnectionState(instance) {
+  return connectionStates.get(instance) || { connected: false, state: 'close', lastError: null };
+}
+
+// Iniciar uma instância Baileys
+async function startInstance(instanceName) {
+  const key = getInstanceKey(instanceName);
+
+  if (instances.has(key)) {
+    logger.info({ instance: instanceName }, 'Instância já existe');
+    return instances.get(key);
+  }
+
+  logger.info({ instance: instanceName }, 'Iniciando instância Baileys...');
+
+  try {
+    // Buscar versão mais recente do Baileys
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    logger.info({ version, isLatest }, 'Versão Baileys');
+
+    const { state, saveCreds } = await useMultiFileAuthState(`./auth/${key}`);
+
+    const sock = makeWASocket({
+      auth: state,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: false,
+      browser: ['LegalFlow', 'Chrome', '120.0.0'],
+      version,
+      // Opções de reconexão
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 10000,
+      emitOwnEvents: true,
+      syncFullHistory: false,
+      markOnlineOnConnect: true,
+    });
+
+    // Salvar credenciais quando atualizadas
+    sock.ev.on('creds.update', saveCreds);
+
+    // Eventos de conexão
+    sock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr, isNewLogin } = update;
+
+      logger.debug({ instance: instanceName, connection, hasQr: !!qr }, 'Connection update');
+
+      if (qr) {
+        qrCodes.set(key, qr);
+        qrcode.generate(qr, { small: true });
+        setConnectionState(key, {
+          connected: false,
+          state: 'connecting',
+          qrAvailable: true,
+          qrExpiresAt: Date.now() + 60000, // QR expira em ~60s
+          lastError: null
+        });
+        logger.info({ instance: instanceName }, 'QR Code gerado - aguardando scan');
+      }
+
+      if (connection === 'open') {
+        const me = sock.user;
+        qrCodes.delete(key);
+        setConnectionState(key, {
+          connected: true,
+          state: 'open',
+          me: me ? { id: me.id, name: me.name, lid: me.lid } : null,
+          qrAvailable: false,
+          lastError: null
+        });
+        logger.info({ instance: instanceName, me: me?.id }, '✅ Conectado com sucesso!');
+      }
+
+      if (connection === 'close') {
+        const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+        const errorMessage = lastDisconnect?.error?.message;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.connectionClosed;
+
+        setConnectionState(key, {
+          connected: false,
+          state: shouldReconnect ? 'reconnecting' : 'close',
+          lastError: errorMessage || `Desconectado (code: ${statusCode})`,
+          qrAvailable: false
+        });
+
+        logger.warn({ instance: instanceName, statusCode, shouldReconnect, error: errorMessage }, 'Conexão fechada');
+
+        if (shouldReconnect) {
+          // Tentar reconectar após 5 segundos
+          setTimeout(() => {
+            logger.info({ instance: instanceName }, 'Tentando reconectar...');
+            startInstance(instanceName);
+          }, 5000);
+        } else {
+          // Logout permanente - limpar instância
+          instances.delete(key);
+          qrCodes.delete(key);
+          // Não apagar auth state automaticamente - deixar para /logout
+        }
+      }
+
+      if (isNewLogin) {
+        logger.info({ instance: instanceName }, 'Nova sessão iniciada');
+      }
+    });
+
+    // Eventos de mensagens (opcional - para debug)
+    sock.ev.on('messages.upsert', ({ messages, type }) => {
+      if (type === 'notify') {
+        messages.forEach(msg => {
+          if (!msg.key.fromMe && msg.message) {
+            logger.debug({ instance: instanceName, from: msg.key.remoteJid, type: Object.keys(msg.message)[0] }, 'Mensagem recebida');
+          }
+        });
+      }
+    });
+
+    // Evento de presença
+    sock.ev.on('presence.update', ({ id, presences }) => {
+      // Opcional: logar presença
+    });
+
+    instances.set(key, sock);
+    return sock;
+
+  } catch (error) {
+    logger.error({ instance: instanceName, error: error.message }, 'Erro ao iniciar instância');
+    setConnectionState(key, {
+      connected: false,
+      state: 'error',
+      lastError: error.message
+    });
+    throw error;
+  }
+}
+
+// ===== ROTAS DA API =====
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'baileys-whatsapp-server',
+    timestamp: new Date().toISOString(),
+    instances: Array.from(instances.keys()).map(k => ({
+      instance: k.replace(`${INSTANCE_PREFIX}-`, ''),
+      connected: instances.get(k)?.user != null
+    }))
+  });
+});
+
+// Listar instâncias
+app.get('/api/whatsapp/baileys/instances', (req, res) => {
+  const list = Array.from(instances.keys()).map(key => {
+    const instanceName = key.replace(`${INSTANCE_PREFIX}-`, '');
+    const state = getConnectionState(key);
+    return { instance: instanceName, ...state };
+  });
+  res.json({ ok: true, instances: list });
+});
+
+// Status de uma instância
+app.get('/api/whatsapp/baileys/status', (req, res) => {
+  const instanceName = req.query.instance || 'default';
+  const key = getInstanceKey(instanceName);
+  const sock = instances.get(key);
+  const state = getConnectionState(key);
+  const connected = !!sock?.user?.id;
+
+  res.json({
+    ok: true,
+    instance: instanceName,
+    connected,
+    state: connected ? 'open' : state.state,
+    me: sock?.user ? { id: sock.user.id, name: sock.user.name, lid: sock.user.lid } : null,
+    qrAvailable: state.qrAvailable || false,
+    qrExpiresIn: state.qrExpiresAt ? Math.max(0, Math.ceil((state.qrExpiresAt - Date.now()) / 1000)) : 0,
+    lastError: state.lastError,
+    updatedAt: state.updatedAt
+  });
+});
+
+// QR Code de uma instância
+app.get('/api/whatsapp/baileys/qr', (req, res) => {
+  const instanceName = req.query.instance || 'default';
+  const key = getInstanceKey(instanceName);
+  const state = getConnectionState(key);
+  const sock = instances.get(key);
+  const connected = !!sock?.user?.id;
+
+  if (connected) {
+    return res.json({
+      ok: true,
+      instance: instanceName,
+      connected: true,
+      qr: null,
+      qrAvailable: false,
+      message: 'Já conectado - QR não necessário'
+    });
+  }
+
+  const qr = qrCodes.get(key);
+  const qrExpiresAt = state.qrExpiresAt || 0;
+  const expiresIn = qrExpiresAt > Date.now() ? Math.ceil((qrExpiresAt - Date.now()) / 1000) : 0;
+
+  res.json({
+    ok: true,
+    instance: instanceName,
+    connected: false,
+    qr,
+    qrAvailable: !!qr,
+    qrExpiresIn: Math.max(0, expiresIn),
+    message: qr ? 'Escaneie o QR Code com o WhatsApp' : 'Aguardando geração do QR...'
+  });
+});
+
+// Reconectar instância
+app.post('/api/whatsapp/baileys/reconnect', async (req, res) => {
+  const instanceName = req.query.instance || 'default';
+  const key = getInstanceKey(instanceName);
+  const sock = instances.get(key);
+
+  try {
+    if (sock) {
+      logger.info({ instance: instanceName }, 'Forçando reconexão...');
+      sock.end(new Error('Reconexão manual solicitada'));
+    }
+
+    // Limpar QR antigo
+    qrCodes.delete(key);
+    setConnectionState(key, { connected: false, state: 'connecting', qrAvailable: false });
+
+    // Iniciar nova conexão
+    await startInstance(instanceName);
+
+    res.json({ ok: true, instance: instanceName, message: 'Reconexão iniciada - aguarde o QR Code' });
+  } catch (error) {
+    logger.error({ instance: instanceName, error: error.message }, 'Erro ao reconectar');
+    res.status(500).json({ ok: false, instance: instanceName, error: error.message });
+  }
+});
+
+// Logout / Desconectar instância
+app.post('/api/whatsapp/baileys/logout', async (req, res) => {
+  const instanceName = req.query.instance || 'default';
+  const key = getInstanceKey(instanceName);
+  const sock = instances.get(key);
+
+  try {
+    if (sock) {
+      logger.info({ instance: instanceName }, 'Fazendo logout...');
+      await sock.logout();
+    }
+
+    // Limpar tudo
+    instances.delete(key);
+    qrCodes.delete(key);
+    connectionStates.delete(key);
+
+    // Remover arquivos de auth
+    import('fs').then(fs => {
+      fs.rmSync(`./auth/${key}`, { recursive: true, force: true }).catch(() => {});
+    });
+
+    res.json({ ok: true, instance: instanceName, message: 'Desconectado com sucesso' });
+  } catch (error) {
+    logger.error({ instance: instanceName, error: error.message }, 'Erro ao fazer logout');
+    res.status(500).json({ ok: false, instance: instanceName, error: error.message });
+  }
+});
+
+// Enviar mensagem (bônus - para testes)
+app.post('/api/whatsapp/baileys/send', async (req, res) => {
+  const instanceName = req.query.instance || 'default';
+  const key = getInstanceKey(instanceName);
+  const sock = instances.get(key);
+  const { to, text } = req.body;
+
+  if (!sock || !sock.user) {
+    return res.status(400).json({ ok: false, error: 'Instância não conectada' });
+  }
+
+  if (!to || !text) {
+    return res.status(400).json({ ok: false, error: 'Parâmetros "to" e "text" obrigatórios' });
+  }
+
+  try {
+    const jid = to.includes('@') ? to : `${to}@s.whatsapp.net`;
+    await sock.sendMessage(jid, { text });
+    res.json({ ok: true, message: 'Enviado' });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// Iniciar instância padrão na inicialização
+async function init() {
+  await startInstance('default');
+
+  app.listen(PORT, () => {
+    logger.info(`🚀 Baileys server rodando na porta ${PORT}`);
+    logger.info(`📱 Instância padrão: default`);
+    logger.info(`🔗 Health: http://localhost:${PORT}/health`);
+    logger.info(`📋 API Base: http://localhost:${PORT}/api/whatsapp/baileys`);
+  });
+}
+
+init().catch(err => {
+  logger.error({ err }, 'Falha na inicialização');
+  process.exit(1);
+});
+
+// Graceful shutdown
+process.on('SIGTERM', async () => {
+  logger.info('SIGTERM recebido - encerrando...');
+  for (const [key, sock] of instances) {
+    try { await sock.logout(); } catch {}
+  }
+  process.exit(0);
+});
+
+process.on('SIGINT', async () => {
+  logger.info('SIGINT recebido - encerrando...');
+  for (const [key, sock] of instances) {
+    try { await sock.logout(); } catch {}
+  }
+  process.exit(0);
+});
