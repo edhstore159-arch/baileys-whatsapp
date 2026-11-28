@@ -14,7 +14,7 @@ WORKDIR /app
 # Usuário não-root (criar antes para ter ownership dos arquivos)
 RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
 
-# Copiar package.json e instalar deps
+# Copiar package.json e instalar deps (cache bust: v2)
 COPY package*.json ./
 RUN npm install --omit=dev
 
