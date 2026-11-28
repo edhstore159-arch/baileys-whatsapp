@@ -106,6 +106,9 @@ async function startInstance(instanceName) {
         const errorMessage = error?.message;
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.connectionClosed;
 
+        // TypeScript 'as Boom' não funciona em .js - usar optional chaining direto
+        // const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode; // REMOVIDO
+
         setConnectionState(key, {
           connected: false,
           state: shouldReconnect ? 'reconnecting' : 'close',

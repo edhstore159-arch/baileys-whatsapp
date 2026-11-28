@@ -11,6 +11,9 @@ RUN apk add --no-cache \
 
 WORKDIR /app
 
+# Usuário não-root (criar antes para ter ownership dos arquivos)
+RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
+
 # Copiar package.json e instalar deps
 COPY package*.json ./
 RUN npm install --omit=dev
@@ -18,11 +21,9 @@ RUN npm install --omit=dev
 # Copiar código
 COPY server.js ./
 
-# Criar diretório de auth com permissões
-RUN mkdir -p /app/auth && chmod 755 /app/auth
+# Criar diretório de auth com permissões corretas para o usuário nodejs
+RUN mkdir -p /app/auth && chown -R nodejs:nodejs /app/auth && chmod 755 /app/auth
 
-# Usuário não-root
-RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
 USER nodejs
 
 EXPOSE 3000
