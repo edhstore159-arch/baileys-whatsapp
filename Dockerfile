@@ -13,7 +13,7 @@ WORKDIR /app
 
 # Copiar package.json e instalar deps
 COPY package*.json ./
-RUN npm ci --omit=dev
+RUN npm install --omit=dev
 
 # Copiar código
 COPY server.js ./
