@@ -22,6 +22,47 @@ const connectionStates = new Map();
 // Logger - configuração simples para evitar erro de custom levels
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
+// ===== Secretária com Claude =====
+const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-4-5';
+const SECRETARY_PROMPT = process.env.SECRETARY_PROMPT ||
+  'Você é a secretária virtual de um escritório. Responda em português, de forma educada, curta e objetiva. Se não souber algo, diga que um atendente humano retornará em breve. Nunca invente informações.';
+const history = new Map(); // jid -> [{role, content}]
+const MAX_HISTORY = 10;
+
+async function askClaude(jid, text) {
+  const msgs = history.get(jid) || [];
+  msgs.push({ role: 'user', content: text });
+  while (msgs.length > MAX_HISTORY) msgs.shift();
+  while (msgs.length && msgs[0].role !== 'user') msgs.shift();
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: CLAUDE_MODEL, max_tokens: 500, system: SECRETARY_PROMPT, messages: msgs })
+  });
+  if (!r.ok) throw new Error(`Claude API ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  const data = await r.json();
+  const reply = data.content?.filter(c => c.type === 'text').map(c => c.text).join('\n').trim();
+  if (reply) { msgs.push({ role: 'assistant', content: reply }); history.set(jid, msgs); }
+  return reply;
+}
+
+async function handleIncoming(sock, instanceName, msg) {
+  const jid = msg.key.remoteJid;
+  if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast' || jid.endsWith('@newsletter')) return;
+  const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text;
+  if (!text) return;
+  try {
+    await sock.readMessages([msg.key]);
+    await sock.sendPresenceUpdate('composing', jid);
+    const reply = await askClaude(jid, text);
+    await sock.sendPresenceUpdate('paused', jid);
+    if (reply) await sock.sendMessage(jid, { text: reply });
+  } catch (error) {
+    logger.error({ instance: instanceName, error: error.message }, 'Erro na secretária');
+  }
+}
+
 // Helpers
 function getInstanceKey(instanceName) {
   return `${INSTANCE_PREFIX}-${instanceName}`;
@@ -150,6 +191,7 @@ async function startInstance(instanceName) {
       if (type === 'notify') {
         messages.forEach(msg => {
           if (!msg.key.fromMe && msg.message) {
+            if (ANTHROPIC_API_KEY) handleIncoming(sock, instanceName, msg);
             logger.debug({ instance: instanceName, from: msg.key.remoteJid, type: Object.keys(msg.message)[0] }, 'Mensagem recebida');
           }
         });
@@ -355,6 +397,7 @@ app.post('/api/whatsapp/baileys/send', async (req, res) => {
 
 // Iniciar instância padrão na inicialização
 async function init() {
+  logger.info(ANTHROPIC_API_KEY ? `Secretária Claude ativa (${CLAUDE_MODEL})` : 'Secretária desativada: defina ANTHROPIC_API_KEY');
   await startInstance('default');
 
   app.listen(PORT, () => {
