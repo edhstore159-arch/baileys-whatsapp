@@ -3,6 +3,7 @@ import fs from 'fs';
 import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import qrcode from 'qrcode-terminal';
+import QRCode from 'qrcode';
 import pino from 'pino';
 
 const app = express();
@@ -77,8 +78,10 @@ async function startInstance(instanceName) {
       logger.debug({ instance: instanceName, connection, hasQr: !!qr }, 'Connection update');
 
       if (qr) {
-        qrCodes.set(key, qr);
-        qrcode.generate(qr, { small: true });
+        // Baileys 7 prefixa a URL wa.me; o WhatsApp só lê o conteúdo após '#'
+        const rawQr = qr.includes('#') ? qr.split('#').pop() : qr;
+        qrCodes.set(key, rawQr);
+        qrcode.generate(rawQr, { small: true });
         setConnectionState(key, {
           connected: false,
           state: 'connecting',
@@ -250,6 +253,26 @@ app.get('/api/whatsapp/baileys/qr', (req, res) => {
     qrExpiresIn: Math.max(0, expiresIn),
     message: qr ? 'Escaneie o QR Code com o WhatsApp' : 'Aguardando geração do QR...'
   });
+});
+
+// QR Code como imagem PNG (abrir no navegador e escanear)
+app.get('/api/whatsapp/baileys/qr.png', async (req, res) => {
+  const key = getInstanceKey(req.query.instance || 'default');
+  const qr = qrCodes.get(key);
+  if (!qr) return res.status(404).send('QR indisponível - atualize em alguns segundos');
+  res.set('Content-Type', 'image/png').set('Cache-Control', 'no-store');
+  res.send(await QRCode.toBuffer(qr, { width: 400, margin: 2 }));
+});
+
+// Página HTML que atualiza o QR sozinha
+app.get('/api/whatsapp/baileys/qr/view', (req, res) => {
+  const inst = encodeURIComponent(req.query.instance || 'default');
+  res.send(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><body style="font-family:sans-serif;text-align:center"><h2>Escaneie com o WhatsApp</h2><img id=q width=320><p id=m></p><script>
+async function t(){const s=await (await fetch('status?instance=${inst}')).json();
+if(s.connected){document.body.innerHTML='<h2>Conectado!</h2>';return}
+const r=await fetch('qr.png?instance=${inst}&t='+Date.now());
+if(r.ok){q.src=URL.createObjectURL(await r.blob());m.textContent=''}else m.textContent='Gerando QR...';
+setTimeout(t,3000)}t()</script>`.replace("'status?","'../status?").replace("'qr.png?","'../qr.png?"));
 });
 
 // Reconectar instância
