@@ -1,388 +1,439 @@
-import express from 'express';
-import fs from 'fs';
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
-import { Boom } from '@hapi/boom';
-import qrcode from 'qrcode-terminal';
-import QRCode from 'qrcode';
-import pino from 'pino';
+/**
+ * Baileys WhatsApp Sidecar for LegalFlow / Espírito Santo AI
+ * - Connects to WhatsApp via QR or pairing code (Baileys)
+ * - Exposes minimal HTTP API for the FastAPI backend
+ * - Forwards inbound messages to the backend webhook
+ * - Persists Baileys auth credentials and keys in Supabase
+ */
+const express = require("express");
+const QRCode = require("qrcode");
+const axios = require("axios");
+const pino = require("pino");
+const {
+  default: makeWASocket,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers,
+  downloadMediaMessage,
+} = require("@whiskeysockets/baileys");
+const { useSupabaseAuthState, clearSupabaseAuthState } = require("./supabaseAuthState");
+
+// Render injects PORT and it must take precedence over BAILEYS_PORT.
+const PORT = parseInt(process.env.PORT || process.env.BAILEYS_PORT || "8002", 10);
+const INTERNAL_TOKEN = process.env.BAILEYS_INTERNAL_TOKEN || "legalflow-baileys-2026";
+const KEEP_ALIVE_INTERVAL_MS = parseInt(process.env.KEEP_ALIVE_INTERVAL_MS || "25000", 10);
+const CONNECT_TIMEOUT_MS = parseInt(process.env.CONNECT_TIMEOUT_MS || "60000", 10);
+const BACKEND_WEBHOOK = process.env.BACKEND_WEBHOOK || "http://localhost:8001/api/whatsapp/webhook/baileys";
+// Optional international-format phone number, digits only. QR remains available if unset.
+const PAIRING_PHONE = String(process.env.BAILEYS_PAIRING_PHONE || "").replace(/\D/g, "");
+
+const logger = pino({ level: "warn" });
+let sock = null;
+let qrRaw = null;
+let qrDataUri = null;
+let qrGeneratedAt = null;
+let connectionState = "close";
+let lastError = null;
+let me = null;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+const MAX_BACKOFF_MS = 60_000;
+const jidRouteCache = new Map();
+
+function jidToPhone(jid) {
+  if (!jid) return "";
+  return String(jid).split("@")[0].split(":")[0];
+}
+
+function resolvePhoneAndJid(msg) {
+  const key = msg.key || {};
+  const remoteJid = key.remoteJid || "";
+  const senderPn = msg.senderPn || key.senderPn || null;
+  const participantPn = msg.participantPn || key.participantPn || null;
+  const altJid = key.remoteJidAlt || null;
+  const phoneJid = [senderPn, participantPn, altJid].find(
+    (candidate) => typeof candidate === "string" && candidate.endsWith("@s.whatsapp.net"),
+  ) || null;
+  const phone = jidToPhone(phoneJid || remoteJid);
+  return { phone, remoteJid, phoneJid, isLid: remoteJid.endsWith("@lid") };
+}
+
+function scheduleStart(delayMs) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startSock().catch((error) => {
+      console.error("[baileys] start failed:", error);
+      scheduleStart(5000);
+    });
+  }, delayMs);
+}
+
+async function startSock() {
+  const auth = await useSupabaseAuthState();
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({
+    version: [2, 3000, 1015901307],
+  }));
+
+  const currentSock = makeWASocket({
+    version,
+    auth: auth.state,
+    browser: Browsers.appropriate("LegalFlow"),
+    logger,
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    defaultQueryTimeoutMs: 120_000,
+    keepAliveIntervalMs: KEEP_ALIVE_INTERVAL_MS,
+    connectTimeoutMs: CONNECT_TIMEOUT_MS,
+    shouldIgnoreJid: (jid) => !jid ? false : jid === "status@broadcast" || jid.endsWith("@broadcast"),
+    getMessage: async () => undefined,
+    retryRequestDelayMs: 350,
+  });
+  sock = currentSock;
+
+  currentSock.ev.on("creds.update", () => {
+    auth.saveCreds().catch((error) => console.error("[baileys] credential persistence failed:", error.message));
+  });
+
+  currentSock.ev.on("connection.update", async (update) => {
+    if (sock !== currentSock) return;
+    const { connection, lastDisconnect } = update;
+    let qr = update.qr;
+    if (qr) {
+      // Baileys 7 prefixa a URL wa.me; o WhatsApp só lê o conteúdo após '#'
+      qr = qr.includes('#') ? qr.split('#').pop() : qr;
+      qrRaw = qr;
+      try {
+        qrDataUri = await QRCode.toDataURL(qr, { margin: 1, scale: 6 });
+      } catch (error) {
+        qrDataUri = null;
+        console.warn("[baileys] QR rendering failed:", error.message);
+      }
+      qrGeneratedAt = Date.now();
+      connectionState = "connecting";
+      console.log("[baileys] QR generated (available via /api/whatsapp/baileys/qr)");
+    }
+    if (connection) connectionState = connection;
+    if (connection === "open") {
+      qrRaw = null;
+      qrDataUri = null;
+      qrGeneratedAt = null;
+      lastError = null;
+      reconnectAttempts = 0;
+      me = currentSock.user || null;
+      console.log("[baileys] connected as", me?.id);
+    }
+    if (connection !== "close") return;
+
+    const code = lastDisconnect?.error?.output?.statusCode;
+    lastError = lastDisconnect?.error?.message || null;
+    const loggedOut = code === DisconnectReason.loggedOut;
+    const replaced = code === 440 || /replaced|conflict/i.test(lastError || "");
+    const qrEnded = /QR refs attempts ended|QR refs/i.test(lastError || "");
+    console.log("[baileys] connection closed", { code, loggedOut, replaced, qrEnded, attempts: reconnectAttempts });
+
+    if (loggedOut || qrEnded) {
+      console.log("[baileys] clearing expired/invalid Supabase auth state");
+      try {
+        await clearSupabaseAuthState();
+      } catch (error) {
+        lastError = error.message;
+        console.error("[baileys] could not clear auth state:", error.message);
+      }
+      qrRaw = null;
+      qrDataUri = null;
+      qrGeneratedAt = null;
+      me = null;
+      reconnectAttempts = 0;
+      scheduleStart(1500);
+    } else if (replaced) {
+      console.warn("[baileys] SESSION CONFLICT: another Baileys instance is logged in.");
+      connectionState = "conflicted";
+      lastError = "Sessão em uso em outro servidor. Desconecte a outra instância ou faça logout e escaneie o QR novamente.";
+      me = null;
+    } else {
+      reconnectAttempts += 1;
+      const delay = Math.min(MAX_BACKOFF_MS, 3000 * (2 ** Math.min(reconnectAttempts - 1, 5)));
+      console.log(`[baileys] reconnecting in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})`);
+      scheduleStart(delay);
+    }
+  });
+
+  currentSock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const msg of messages) {
+      try {
+        if (!msg.message || msg.key?.fromMe) continue;
+        const remote = msg.key?.remoteJid || "";
+        if (remote.endsWith("@g.us") || remote.endsWith("@broadcast") || remote === "status@broadcast") continue;
+
+        const { phone, remoteJid, phoneJid, isLid } = resolvePhoneAndJid(msg);
+        if (!phone) continue;
+        jidRouteCache.set(phone, remoteJid);
+        if (phoneJid) jidRouteCache.set(jidToPhone(phoneJid), remoteJid);
+
+        const m = msg.message;
+        let text = "";
+        let audioBase64 = null;
+        let audioMime = null;
+        let imageBase64 = null;
+        let imageMime = null;
+        let imageCaption = null;
+        if (m.conversation) text = m.conversation;
+        else if (m.extendedTextMessage?.text) text = m.extendedTextMessage.text;
+        else if (m.imageMessage) {
+          imageCaption = m.imageMessage.caption || null;
+          text = imageCaption || "[Imagem recebida]";
+          try {
+            const buffer = await downloadMediaMessage(msg, "buffer", {}, { logger });
+            imageBase64 = Buffer.from(buffer).toString("base64");
+            imageMime = m.imageMessage.mimetype || "image/jpeg";
+          } catch (error) {
+            console.warn("[baileys] image download failed:", error.message);
+          }
+        } else if (m.audioMessage) {
+          try {
+            const buffer = await downloadMediaMessage(msg, "buffer", {}, { logger });
+            audioBase64 = Buffer.from(buffer).toString("base64");
+            audioMime = m.audioMessage.mimetype || "audio/ogg; codecs=opus";
+            text = "[Áudio recebido]";
+          } catch (error) {
+            console.warn("[baileys] audio download failed:", error.message);
+            text = "[Áudio recebido - falha ao baixar]";
+          }
+        } else if (m.documentMessage) {
+          const docMime = m.documentMessage.mimetype || "";
+          if (docMime.startsWith("image/")) {
+            try {
+              const buffer = await downloadMediaMessage(msg, "buffer", {}, { logger });
+              imageBase64 = Buffer.from(buffer).toString("base64");
+              imageMime = docMime;
+              imageCaption = m.documentMessage.caption || m.documentMessage.fileName || null;
+              text = imageCaption || "[Documento-imagem recebido]";
+            } catch (_) {
+              text = "[Documento recebido]";
+            }
+          } else {
+            text = `[Documento: ${m.documentMessage.fileName || "arquivo"}]`;
+          }
+        } else if (m.videoMessage) text = "[Vídeo recebido]";
+        else if (m.stickerMessage) text = "[Sticker]";
+        else continue;
+
+        const payload = {
+          token: INTERNAL_TOKEN,
+          phone,
+          jid: remoteJid,
+          phone_jid: phoneJid,
+          is_lid: isLid,
+          name: msg.pushName || phone,
+          text,
+          audio_base64: audioBase64,
+          audio_mime: audioMime,
+          image_base64: imageBase64,
+          image_mime: imageMime,
+          image_caption: imageCaption,
+          message_id: msg.key.id,
+          timestamp: msg.messageTimestamp,
+        };
+        await axios.post(BACKEND_WEBHOOK, payload, { timeout: 20000, maxBodyLength: 50 * 1024 * 1024 });
+      } catch (error) {
+        console.warn("[baileys] message handling/forwarding failed:", error.message);
+      }
+    }
+  });
+
+  // Request a pairing code only when configured and not already registered.
+  if (PAIRING_PHONE && !auth.state.creds.registered) {
+    try {
+      const code = await currentSock.requestPairingCode(PAIRING_PHONE);
+      console.log("[baileys] PAIRING CODE:", code);
+    } catch (error) {
+      console.warn("[baileys] pairing code failed:", error.message);
+    }
+  }
+}
 
 const app = express();
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "4mb" }));
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", process.env.CORS_ORIGIN || "*");
+  res.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-internal-token, apikey, x-client-info");
+  res.header("Access-Control-Max-Age", "86400");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
 
-const PORT = process.env.PORT || 3000;
-const AUTH_DIR = process.env.AUTH_DIR || './auth';
-const INSTANCE_PREFIX = process.env.INSTANCE_PREFIX || 'legalflow';
-
-// Armazenamento em memória das instâncias
-const instances = new Map();
-const qrCodes = new Map();
-const connectionStates = new Map();
-
-// Logger - configuração simples para evitar erro de custom levels
-const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
-
-// Helpers
-function getInstanceKey(instanceName) {
-  return `${INSTANCE_PREFIX}-${instanceName}`;
+function extractToken(req) {
+  const headerToken = req.header("x-internal-token");
+  if (headerToken) return headerToken;
+  const bearer = (req.header("authorization") || "").match(/^Bearer\s+(.+)$/i);
+  if (bearer) return bearer[1].trim();
+  return typeof req.query?.token === "string" ? req.query.token : "";
 }
 
-function setConnectionState(instance, state) {
-  connectionStates.set(instance, { ...connectionStates.get(instance), ...state, updatedAt: Date.now() });
+function authMiddleware(req, res, next) {
+  if (extractToken(req) !== INTERNAL_TOKEN) return res.status(401).json({ ok: false, error: "unauthorized" });
+  next();
 }
 
-function getConnectionState(instance) {
-  return connectionStates.get(instance) || { connected: false, state: 'close', lastError: null };
-}
-
-// Iniciar uma instância Baileys
-async function startInstance(instanceName) {
-  const key = getInstanceKey(instanceName);
-
-  if (instances.has(key)) {
-    logger.info({ instance: instanceName }, 'Instância já existe');
-    return instances.get(key);
-  }
-
-  logger.info({ instance: instanceName }, 'Iniciando instância Baileys...');
-
-  try {
-    // Buscar versão mais recente do Baileys
-    const { version, isLatest } = await fetchLatestBaileysVersion();
-    logger.info({ version, isLatest }, 'Versão Baileys');
-
-    const { state, saveCreds } = await useMultiFileAuthState(`${AUTH_DIR}/${key}`);
-
-    const sock = makeWASocket({
-      auth: state,
-      logger: pino({ level: 'silent' }),
-      printQRInTerminal: false,
-      browser: ['LegalFlow', 'Chrome', '120.0.0'],
-      version,
-      // Opções de reconexão
-      connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000,
-      keepAliveIntervalMs: 10000,
-      emitOwnEvents: true,
-      syncFullHistory: false,
-      markOnlineOnConnect: true,
-    });
-
-    // Salvar credenciais quando atualizadas
-    sock.ev.on('creds.update', saveCreds);
-
-    // Eventos de conexão
-    sock.ev.on('connection.update', (update) => {
-      const { connection, lastDisconnect, qr, isNewLogin } = update;
-
-      logger.debug({ instance: instanceName, connection, hasQr: !!qr }, 'Connection update');
-
-      if (qr) {
-        // Baileys 7 prefixa a URL wa.me; o WhatsApp só lê o conteúdo após '#'
-        const rawQr = qr.includes('#') ? qr.split('#').pop() : qr;
-        qrCodes.set(key, rawQr);
-        qrcode.generate(rawQr, { small: true });
-        setConnectionState(key, {
-          connected: false,
-          state: 'connecting',
-          qrAvailable: true,
-          qrExpiresAt: Date.now() + 60000, // QR expira em ~60s
-          lastError: null
-        });
-        logger.info({ instance: instanceName }, 'QR Code gerado - aguardando scan');
-      }
-
-      if (connection === 'open') {
-        const me = sock.user;
-        qrCodes.delete(key);
-        setConnectionState(key, {
-          connected: true,
-          state: 'open',
-          me: me ? { id: me.id, name: me.name, lid: me.lid } : null,
-          qrAvailable: false,
-          lastError: null
-        });
-        logger.info({ instance: instanceName, me: me?.id }, '✅ Conectado com sucesso!');
-      }
-
-      if (connection === 'close') {
-        const error = lastDisconnect?.error;
-        const statusCode = error?.output?.statusCode;
-        const errorMessage = error?.message;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-
-        // Remove o socket morto para que startInstance crie um novo
-        if (instances.get(key) === sock) instances.delete(key);
-
-        // TypeScript 'as Boom' não funciona em .js - usar optional chaining direto
-        // const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode; // REMOVIDO
-
-        setConnectionState(key, {
-          connected: false,
-          state: shouldReconnect ? 'reconnecting' : 'close',
-          lastError: errorMessage || `Desconectado (code: ${statusCode})`,
-          qrAvailable: false
-        });
-
-        logger.warn({ instance: instanceName, statusCode, shouldReconnect, error: errorMessage }, 'Conexão fechada');
-
-        if (shouldReconnect) {
-          // Tentar reconectar após 5 segundos
-          setTimeout(() => {
-            logger.info({ instance: instanceName }, 'Tentando reconectar...');
-            startInstance(instanceName);
-          }, 5000);
-        } else {
-          // Logout permanente - limpar instância
-          instances.delete(key);
-          qrCodes.delete(key);
-          // Não apagar auth state automaticamente - deixar para /logout
-        }
-      }
-
-      if (isNewLogin) {
-        logger.info({ instance: instanceName }, 'Nova sessão iniciada');
-      }
-    });
-
-    // Eventos de mensagens (opcional - para debug)
-    sock.ev.on('messages.upsert', ({ messages, type }) => {
-      if (type === 'notify') {
-        messages.forEach(msg => {
-          if (!msg.key.fromMe && msg.message) {
-            logger.debug({ instance: instanceName, from: msg.key.remoteJid, type: Object.keys(msg.message)[0] }, 'Mensagem recebida');
-          }
-        });
-      }
-    });
-
-    // Evento de presença
-    sock.ev.on('presence.update', ({ id, presences }) => {
-      // Opcional: logar presença
-    });
-
-    instances.set(key, sock);
-    return sock;
-
-  } catch (error) {
-    logger.error({ instance: instanceName, error: error.message }, 'Erro ao iniciar instância');
-    setConnectionState(key, {
-      connected: false,
-      state: 'error',
-      lastError: error.message
-    });
-    throw error;
+async function stopSocket({ logout = false } = {}) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  const oldSock = sock;
+  sock = null; // Ignore the close event caused by this intentional stop.
+  if (oldSock) {
+    try {
+      if (logout) await oldSock.logout();
+      else await oldSock.end();
+    } catch (_) {}
   }
 }
 
-// ===== ROTAS DA API =====
+async function resetLocalState() {
+  qrRaw = null;
+  qrDataUri = null;
+  qrGeneratedAt = null;
+  connectionState = "close";
+  lastError = null;
+  me = null;
+  reconnectAttempts = 0;
+  jidRouteCache.clear();
+}
 
-// Health check
-app.get('/health', (req, res) => {
+async function forceNewSession(delay = 1000) {
+  await stopSocket();
+  await clearSupabaseAuthState();
+  await resetLocalState();
+  scheduleStart(delay);
+}
+
+const BAILEYS_PREFIX = "/api/whatsapp/baileys";
+app.get("/", (_req, res) => res.json({ ok: true, service: "baileys", version: "1.0.0" }));
+app.get("/health", (_req, res) => res.json({ ok: true, service: "baileys" }));
+app.get(`${BAILEYS_PREFIX}/status`, authMiddleware, (_req, res) => {
+  const age = qrGeneratedAt ? Date.now() - qrGeneratedAt : null;
   res.json({
     ok: true,
-    service: 'baileys-whatsapp-server',
-    timestamp: new Date().toISOString(),
-    instances: Array.from(instances.keys()).map(k => ({
-      instance: k.replace(`${INSTANCE_PREFIX}-`, ''),
-      connected: instances.get(k)?.user != null
-    }))
+    connected: connectionState === "open",
+    state: connectionState,
+    me: me ? { id: me.id, name: me.name } : null,
+    has_qr: !!qrDataUri,
+    qr_available: !!qrDataUri,
+    qr_expires_in_s: age !== null ? Math.max(0, 60 - Math.round(age / 1000)) : null,
+    last_error: lastError,
   });
 });
-
-// Listar instâncias
-app.get('/api/whatsapp/baileys/instances', (req, res) => {
-  const list = Array.from(instances.keys()).map(key => {
-    const instanceName = key.replace(`${INSTANCE_PREFIX}-`, '');
-    const state = getConnectionState(key);
-    return { instance: instanceName, ...state };
-  });
-  res.json({ ok: true, instances: list });
-});
-
-// Status de uma instância
-app.get('/api/whatsapp/baileys/status', (req, res) => {
-  const instanceName = req.query.instance || 'default';
-  const key = getInstanceKey(instanceName);
-  const sock = instances.get(key);
-  const state = getConnectionState(key);
-  const connected = !!sock?.user?.id;
-
+app.get(`${BAILEYS_PREFIX}/qr`, authMiddleware, (_req, res) => {
+  const age = qrGeneratedAt ? Date.now() - qrGeneratedAt : null;
   res.json({
     ok: true,
-    instance: instanceName,
-    connected,
-    state: connected ? 'open' : state.state,
-    me: sock?.user ? { id: sock.user.id, name: sock.user.name, lid: sock.user.lid } : null,
-    qrAvailable: state.qrAvailable || false,
-    qrExpiresIn: state.qrExpiresAt ? Math.max(0, Math.ceil((state.qrExpiresAt - Date.now()) / 1000)) : 0,
-    lastError: state.lastError,
-    updatedAt: state.updatedAt
+    connected: connectionState === "open",
+    state: connectionState,
+    qr: qrDataUri,
+    qr_raw: qrRaw,
+    qr_age_s: age !== null ? Math.round(age / 1000) : null,
+    qr_expires_in_s: age !== null ? Math.max(0, 60 - Math.round(age / 1000)) : null,
   });
 });
 
-// QR Code de uma instância
-app.get('/api/whatsapp/baileys/qr', (req, res) => {
-  const instanceName = req.query.instance || 'default';
-  const key = getInstanceKey(instanceName);
-  const state = getConnectionState(key);
-  const sock = instances.get(key);
-  const connected = !!sock?.user?.id;
-
-  if (connected) {
-    return res.json({
-      ok: true,
-      instance: instanceName,
-      connected: true,
-      qr: null,
-      qrAvailable: false,
-      message: 'Já conectado - QR não necessário'
-    });
-  }
-
-  const qr = qrCodes.get(key);
-  const qrExpiresAt = state.qrExpiresAt || 0;
-  const expiresIn = qrExpiresAt > Date.now() ? Math.ceil((qrExpiresAt - Date.now()) / 1000) : 0;
-
-  res.json({
-    ok: true,
-    instance: instanceName,
-    connected: false,
-    qr,
-    qrAvailable: !!qr,
-    qrExpiresIn: Math.max(0, expiresIn),
-    message: qr ? 'Escaneie o QR Code com o WhatsApp' : 'Aguardando geração do QR...'
-  });
-});
-
-// QR Code como imagem PNG (abrir no navegador e escanear)
-app.get('/api/whatsapp/baileys/qr.png', async (req, res) => {
-  const key = getInstanceKey(req.query.instance || 'default');
-  const qr = qrCodes.get(key);
-  if (!qr) return res.status(404).send('QR indisponível - atualize em alguns segundos');
-  res.set('Content-Type', 'image/png').set('Cache-Control', 'no-store');
-  res.send(await QRCode.toBuffer(qr, { width: 400, margin: 2 }));
-});
-
-// Página HTML que atualiza o QR sozinha
-app.get('/api/whatsapp/baileys/qr/view', (req, res) => {
-  const inst = encodeURIComponent(req.query.instance || 'default');
-  res.send(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><body style="font-family:sans-serif;text-align:center"><h2>Escaneie com o WhatsApp</h2><img id=q width=320><p id=m></p><script>
-async function t(){const s=await (await fetch('status?instance=${inst}')).json();
-if(s.connected){document.body.innerHTML='<h2>Conectado!</h2>';return}
-const r=await fetch('qr.png?instance=${inst}&t='+Date.now());
-if(r.ok){q.src=URL.createObjectURL(await r.blob());m.textContent=''}else m.textContent='Gerando QR...';
-setTimeout(t,3000)}t()</script>`.replace("'status?","'../status?").replace("'qr.png?","'../qr.png?"));
-});
-
-// Reconectar instância
-app.post('/api/whatsapp/baileys/reconnect', async (req, res) => {
-  const instanceName = req.query.instance || 'default';
-  const key = getInstanceKey(instanceName);
-  const sock = instances.get(key);
-
+app.post(`${BAILEYS_PREFIX}/reconnect`, authMiddleware, async (_req, res) => {
   try {
-    if (sock) {
-      logger.info({ instance: instanceName }, 'Forçando reconexão...');
-      instances.delete(key);
-      try { sock.end(new Error('Reconexão manual solicitada')); } catch {}
-    }
-
-    // Limpar QR antigo
-    qrCodes.delete(key);
-    setConnectionState(key, { connected: false, state: 'connecting', qrAvailable: false });
-
-    // Iniciar nova conexão
-    await startInstance(instanceName);
-
-    res.json({ ok: true, instance: instanceName, message: 'Reconexão iniciada - aguarde o QR Code' });
+    await forceNewSession(1000);
+    res.json({ ok: true, message: "Sessão removida do Supabase. Um novo QR aparecerá em instantes." });
   } catch (error) {
-    logger.error({ instance: instanceName, error: error.message }, 'Erro ao reconectar');
-    res.status(500).json({ ok: false, instance: instanceName, error: error.message });
+    res.status(500).json({ ok: false, error: error.message });
   }
 });
-
-// Logout / Desconectar instância
-app.post('/api/whatsapp/baileys/logout', async (req, res) => {
-  const instanceName = req.query.instance || 'default';
-  const key = getInstanceKey(instanceName);
-  const sock = instances.get(key);
-
+app.post(`${BAILEYS_PREFIX}/refresh`, authMiddleware, async (_req, res) => {
   try {
-    if (sock) {
-      logger.info({ instance: instanceName }, 'Fazendo logout...');
-      await sock.logout();
-    }
-
-    // Limpar tudo
-    instances.delete(key);
-    qrCodes.delete(key);
-    connectionStates.delete(key);
-
-    // Remover arquivos de auth
-    fs.rmSync(`${AUTH_DIR}/${key}`, { recursive: true, force: true });
-
-    res.json({ ok: true, instance: instanceName, message: 'Desconectado com sucesso' });
+    await stopSocket();
+    await resetLocalState();
+    scheduleStart(500);
+    res.json({ ok: true, message: "Conexão reiniciada. Se necessário, um novo QR aparecerá." });
   } catch (error) {
-    logger.error({ instance: instanceName, error: error.message }, 'Erro ao fazer logout');
-    res.status(500).json({ ok: false, instance: instanceName, error: error.message });
+    res.status(500).json({ ok: false, error: error.message });
   }
 });
-
-// Enviar mensagem (bônus - para testes)
-app.post('/api/whatsapp/baileys/send', async (req, res) => {
-  const instanceName = req.query.instance || 'default';
-  const key = getInstanceKey(instanceName);
-  const sock = instances.get(key);
-  const { to, text } = req.body;
-
-  if (!sock || !sock.user) {
-    return res.status(400).json({ ok: false, error: 'Instância não conectada' });
-  }
-
-  if (!to || !text) {
-    return res.status(400).json({ ok: false, error: 'Parâmetros "to" e "text" obrigatórios' });
-  }
-
+app.post(`${BAILEYS_PREFIX}/logout`, authMiddleware, async (_req, res) => {
   try {
-    const jid = to.includes('@') ? to : `${to}@s.whatsapp.net`;
-    await sock.sendMessage(jid, { text });
-    res.json({ ok: true, message: 'Enviado' });
+    await stopSocket({ logout: true });
+    await clearSupabaseAuthState();
+    await resetLocalState();
+    scheduleStart(1500);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+app.post("/restart", authMiddleware, async (_req, res) => {
+  try {
+    await forceNewSession(1000);
+    res.json({ ok: true, message: "Sessão removida do Supabase. Um novo QR aparecerá em instantes." });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }
 });
 
-// Iniciar instância padrão na inicialização
-async function init() {
-  await startInstance('default');
-
-  app.listen(PORT, () => {
-    logger.info(`🚀 Baileys server rodando na porta ${PORT}`);
-    logger.info(`📱 Instância padrão: default`);
-    logger.info(`🔗 Health: http://localhost:${PORT}/health`);
-    logger.info(`📋 API Base: http://localhost:${PORT}/api/whatsapp/baileys`);
-  });
+function resolveSendJid({ jid, phone }) {
+  if (jid && typeof jid === "string" && jid.includes("@")) return jid;
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (!digits) return null;
+  return jidRouteCache.get(digits) || `${digits}@s.whatsapp.net`;
 }
 
-init().catch(err => {
-  logger.error({ err }, 'Falha na inicialização');
-  process.exit(1);
+app.post("/send-text", authMiddleware, async (req, res) => {
+  if (!sock || connectionState !== "open") return res.status(503).json({ ok: false, error: "not-connected", state: connectionState });
+  const { phone, text, jid: explicitJid } = req.body || {};
+  if ((!phone && !explicitJid) || !text) return res.status(400).json({ ok: false, error: "phone|jid and text required" });
+  try {
+    const jid = resolveSendJid({ jid: explicitJid, phone });
+    if (!jid) return res.status(400).json({ ok: false, error: "could not resolve target jid" });
+    const result = await sock.sendMessage(jid, { text });
+    res.json({ ok: true, message_id: result?.key?.id, jid });
+  } catch (error) {
+    console.error("[baileys] send error", error);
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+app.post("/send-audio", authMiddleware, async (req, res) => {
+  if (!sock || connectionState !== "open") return res.status(503).json({ ok: false, error: "not-connected", state: connectionState });
+  const { phone, audio_base64: audioBase64, mime, jid: explicitJid } = req.body || {};
+  if ((!phone && !explicitJid) || !audioBase64) return res.status(400).json({ ok: false, error: "phone|jid and audio_base64 required" });
+  try {
+    const jid = resolveSendJid({ jid: explicitJid, phone });
+    if (!jid) return res.status(400).json({ ok: false, error: "could not resolve target jid" });
+    const result = await sock.sendMessage(jid, {
+      audio: Buffer.from(audioBase64, "base64"),
+      mimetype: mime || "audio/mp4",
+      ptt: true,
+    });
+    res.json({ ok: true, message_id: result?.key?.id, jid });
+  } catch (error) {
+    console.error("[baileys] send-audio error", error);
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+app.post("/logout", authMiddleware, async (_req, res) => {
+  try {
+    await stopSocket({ logout: true });
+    await clearSupabaseAuthState();
+    await resetLocalState();
+    scheduleStart(1500);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
 });
 
-// Graceful shutdown
-process.on('SIGTERM', async () => {
-  logger.info('SIGTERM recebido - encerrando...');
-  for (const [key, sock] of instances) {
-    try { sock.end(undefined); } catch {}
-  }
-  process.exit(0);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[baileys] HTTP API listening on :${PORT}`);
+  startSock().catch((error) => {
+    console.error("[baileys] start failed:", error);
+    scheduleStart(5000);
+  });
 });
 
-process.on('SIGINT', async () => {
-  logger.info('SIGINT recebido - encerrando...');
-  for (const [key, sock] of instances) {
-    try { sock.end(undefined); } catch {}
-  }
-  process.exit(0);
-});
+process.on("uncaughtException", (error) => console.error("uncaught:", error));
+process.on("unhandledRejection", (error) => console.error("unhandled:", error));
