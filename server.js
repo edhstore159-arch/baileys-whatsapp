@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import qrcode from 'qrcode-terminal';
@@ -104,7 +105,10 @@ async function startInstance(instanceName) {
         const error = lastDisconnect?.error;
         const statusCode = error?.output?.statusCode;
         const errorMessage = error?.message;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.connectionClosed;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+        // Remove o socket morto para que startInstance crie um novo
+        if (instances.get(key) === sock) instances.delete(key);
 
         // TypeScript 'as Boom' não funciona em .js - usar optional chaining direto
         // const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode; // REMOVIDO
@@ -256,7 +260,8 @@ app.post('/api/whatsapp/baileys/reconnect', async (req, res) => {
   try {
     if (sock) {
       logger.info({ instance: instanceName }, 'Forçando reconexão...');
-      sock.end(new Error('Reconexão manual solicitada'));
+      instances.delete(key);
+      try { sock.end(new Error('Reconexão manual solicitada')); } catch {}
     }
 
     // Limpar QR antigo
@@ -291,9 +296,7 @@ app.post('/api/whatsapp/baileys/logout', async (req, res) => {
     connectionStates.delete(key);
 
     // Remover arquivos de auth
-    import('fs').then(fs => {
-      fs.rmSync(`./auth/${key}`, { recursive: true, force: true }).catch(() => {});
-    });
+    fs.rmSync(`./auth/${key}`, { recursive: true, force: true });
 
     res.json({ ok: true, instance: instanceName, message: 'Desconectado com sucesso' });
   } catch (error) {
@@ -347,7 +350,7 @@ init().catch(err => {
 process.on('SIGTERM', async () => {
   logger.info('SIGTERM recebido - encerrando...');
   for (const [key, sock] of instances) {
-    try { await sock.logout(); } catch {}
+    try { sock.end(undefined); } catch {}
   }
   process.exit(0);
 });
@@ -355,7 +358,7 @@ process.on('SIGTERM', async () => {
 process.on('SIGINT', async () => {
   logger.info('SIGINT recebido - encerrando...');
   for (const [key, sock] of instances) {
-    try { await sock.logout(); } catch {}
+    try { sock.end(undefined); } catch {}
   }
   process.exit(0);
 });
