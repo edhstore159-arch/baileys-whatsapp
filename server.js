@@ -10,6 +10,7 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 const PORT = process.env.PORT || 3000;
+const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const INSTANCE_PREFIX = process.env.INSTANCE_PREFIX || 'legalflow';
 
 // Armazenamento em memória das instâncias
@@ -49,7 +50,7 @@ async function startInstance(instanceName) {
     const { version, isLatest } = await fetchLatestBaileysVersion();
     logger.info({ version, isLatest }, 'Versão Baileys');
 
-    const { state, saveCreds } = await useMultiFileAuthState(`./auth/${key}`);
+    const { state, saveCreds } = await useMultiFileAuthState(`${AUTH_DIR}/${key}`);
 
     const sock = makeWASocket({
       auth: state,
@@ -296,7 +297,7 @@ app.post('/api/whatsapp/baileys/logout', async (req, res) => {
     connectionStates.delete(key);
 
     // Remover arquivos de auth
-    fs.rmSync(`./auth/${key}`, { recursive: true, force: true });
+    fs.rmSync(`${AUTH_DIR}/${key}`, { recursive: true, force: true });
 
     res.json({ ok: true, instance: instanceName, message: 'Desconectado com sucesso' });
   } catch (error) {
