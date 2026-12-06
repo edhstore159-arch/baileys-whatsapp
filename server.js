@@ -338,6 +338,32 @@ app.get(`${BAILEYS_PREFIX}/qr`, authMiddleware, (_req, res) => {
   });
 });
 
+app.get(`${BAILEYS_PREFIX}/qr.png`, authMiddleware, (_req, res) => {
+  const m = /^data:image\/png;base64,(.+)$/.exec(qrDataUri || "");
+  if (!m) return res.status(404).type("text/plain").send("QR indisponivel");
+  res.set("Cache-Control", "no-store").type("image/png").send(Buffer.from(m[1], "base64"));
+});
+app.get(`${BAILEYS_PREFIX}/qr/view`, authMiddleware, (req, res) => {
+  const token = encodeURIComponent(extractToken(req));
+  res.type("html").send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<body style="font-family:sans-serif;text-align:center;padding:16px"><h2>Escaneie com o WhatsApp</h2>
+<p>WhatsApp &gt; Aparelhos conectados &gt; Conectar um aparelho</p>
+<img id="q" width="320" height="320" alt=""><p id="m">Gerando QR...</p>
+<script>
+const T="${token}", B=location.pathname.replace(/\\/qr\\/view$/,"");
+async function tick(){
+  try{
+    const s=await (await fetch(B+"/status?token="+T)).json();
+    if(s.connected){document.body.innerHTML="<h2>WhatsApp conectado"+(s.me&&s.me.name?": "+s.me.name:"")+"</h2>";return;}
+    const r=await fetch(B+"/qr.png?token="+T+"&t="+Date.now());
+    if(r.ok){q.src=URL.createObjectURL(await r.blob());m.textContent="Atualiza sozinho. Escaneie logo.";}
+    else m.textContent="Gerando QR...";
+  }catch(e){m.textContent="Erro de rede, tentando de novo...";}
+  setTimeout(tick,3000);
+}
+tick();
+</script>`);
+});
 app.post(`${BAILEYS_PREFIX}/reconnect`, authMiddleware, async (_req, res) => {
   try {
     await forceNewSession(1000);
