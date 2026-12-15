@@ -14,7 +14,11 @@ async function useAuthState() {
 
 async function clearAuthState() {
   if (STORAGE === "supabase") return clearSupabaseAuthState();
-  fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+  // Apaga só o conteúdo: AUTH_DIR pode ser a raiz de um volume (não pode ser removida).
+  if (!fs.existsSync(AUTH_DIR)) return;
+  for (const name of fs.readdirSync(AUTH_DIR)) {
+    fs.rmSync(`${AUTH_DIR}/${name}`, { recursive: true, force: true });
+  }
 }
 
 console.log(`[baileys] auth storage: ${STORAGE}${STORAGE === "file" ? ` (${AUTH_DIR})` : ""}`);

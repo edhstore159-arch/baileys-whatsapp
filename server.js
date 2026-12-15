@@ -359,6 +359,7 @@ app.get(`${BAILEYS_PREFIX}/status`, authMiddleware, (_req, res) => {
     last_disconnect_code: lastDisconnectCode,
     wa_version: waVersion,
     auth_storage: (process.env.AUTH_STORAGE || "file").toLowerCase(),
+    auth_dir: process.env.AUTH_DIR || "./auth_info",
   });
 });
 app.get(`${BAILEYS_PREFIX}/qr`, authMiddleware, (_req, res) => {
