@@ -3,7 +3,7 @@
  * - Connects to WhatsApp via QR or pairing code (Baileys)
  * - Exposes minimal HTTP API for the FastAPI backend
  * - Forwards inbound messages to the backend webhook
- * - Persists Baileys auth credentials and keys in Supabase
+ * - Persists Baileys auth on disk (Railway volume) or Supabase (AUTH_STORAGE)
  */
 const express = require("express");
 const QRCode = require("qrcode");
@@ -16,14 +16,43 @@ const {
   Browsers,
   downloadMediaMessage,
 } = require("@whiskeysockets/baileys");
-const { useSupabaseAuthState, clearSupabaseAuthState } = require("./supabaseAuthState");
+const { useAuthState, clearAuthState } = require("./authState");
 
 // Render injects PORT and it must take precedence over BAILEYS_PORT.
 const PORT = parseInt(process.env.PORT || process.env.BAILEYS_PORT || "8002", 10);
 const INTERNAL_TOKEN = process.env.BAILEYS_INTERNAL_TOKEN || "legalflow-baileys-2026";
 const KEEP_ALIVE_INTERVAL_MS = parseInt(process.env.KEEP_ALIVE_INTERVAL_MS || "25000", 10);
 const CONNECT_TIMEOUT_MS = parseInt(process.env.CONNECT_TIMEOUT_MS || "60000", 10);
-const BACKEND_WEBHOOK = process.env.BACKEND_WEBHOOK || "http://localhost:8001/api/whatsapp/webhook/baileys";
+const BACKEND_WEBHOOK = process.env.BACKEND_WEBHOOK || "https://backend-gygy.onrender.com/api/whatsapp/webhook/baileys";
+const BACKEND_PING_MS = parseInt(process.env.BACKEND_PING_MS || "600000", 10);
+const WEBHOOK_RETRY_DELAYS_MS = [0, 5000, 15000, 30000];
+
+// Render free sleeps after ~15 min: retry so the first message after waking is not lost.
+async function forwardToBackend(payload) {
+  for (let i = 0; i < WEBHOOK_RETRY_DELAYS_MS.length; i++) {
+    if (WEBHOOK_RETRY_DELAYS_MS[i]) await new Promise((r) => setTimeout(r, WEBHOOK_RETRY_DELAYS_MS[i]));
+    try {
+      await axios.post(BACKEND_WEBHOOK, payload, { timeout: 60000, maxBodyLength: 50 * 1024 * 1024 });
+      return true;
+    } catch (error) {
+      const status = error.response?.status;
+      console.warn(`[baileys] webhook attempt ${i + 1} failed:`, status || error.message);
+      if (status && status >= 400 && status < 500) return false;
+    }
+  }
+  return false;
+}
+
+// Keeps the Render backend awake (Railway runs 24h).
+function startBackendPing() {
+  if (!BACKEND_PING_MS) return;
+  const healthUrl = `${new URL(BACKEND_WEBHOOK).origin}/api/health`;
+  const ping = () => axios.get(healthUrl, { timeout: 60000 })
+    .then(() => console.log("[baileys] backend ping ok"))
+    .catch((e) => console.warn("[baileys] backend ping failed:", e.message));
+  ping();
+  setInterval(ping, BACKEND_PING_MS);
+}
 // Optional international-format phone number, digits only. QR remains available if unset.
 const PAIRING_PHONE = String(process.env.BAILEYS_PAIRING_PHONE || "").replace(/\D/g, "");
 
@@ -70,7 +99,7 @@ function scheduleStart(delayMs) {
 }
 
 async function startSock() {
-  const auth = await useSupabaseAuthState();
+  const auth = await useAuthState();
   const { version } = await fetchLatestBaileysVersion().catch(() => ({
     version: [2, 3000, 1015901307],
   }));
@@ -133,9 +162,9 @@ async function startSock() {
     console.log("[baileys] connection closed", { code, loggedOut, replaced, qrEnded, attempts: reconnectAttempts });
 
     if (loggedOut || qrEnded) {
-      console.log("[baileys] clearing expired/invalid Supabase auth state");
+      console.log("[baileys] clearing expired/invalid auth state");
       try {
-        await clearSupabaseAuthState();
+        await clearAuthState();
       } catch (error) {
         lastError = error.message;
         console.error("[baileys] could not clear auth state:", error.message);
@@ -236,7 +265,7 @@ async function startSock() {
           message_id: msg.key.id,
           timestamp: msg.messageTimestamp,
         };
-        await axios.post(BACKEND_WEBHOOK, payload, { timeout: 20000, maxBodyLength: 50 * 1024 * 1024 });
+        forwardToBackend(payload);
       } catch (error) {
         console.warn("[baileys] message handling/forwarding failed:", error.message);
       }
@@ -304,7 +333,7 @@ async function resetLocalState() {
 
 async function forceNewSession(delay = 1000) {
   await stopSocket();
-  await clearSupabaseAuthState();
+  await clearAuthState();
   await resetLocalState();
   scheduleStart(delay);
 }
@@ -367,7 +396,7 @@ tick();
 app.post(`${BAILEYS_PREFIX}/reconnect`, authMiddleware, async (_req, res) => {
   try {
     await forceNewSession(1000);
-    res.json({ ok: true, message: "Sessão removida do Supabase. Um novo QR aparecerá em instantes." });
+    res.json({ ok: true, message: "Sessão removida. Um novo QR aparecerá em instantes." });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }
@@ -385,7 +414,7 @@ app.post(`${BAILEYS_PREFIX}/refresh`, authMiddleware, async (_req, res) => {
 app.post(`${BAILEYS_PREFIX}/logout`, authMiddleware, async (_req, res) => {
   try {
     await stopSocket({ logout: true });
-    await clearSupabaseAuthState();
+    await clearAuthState();
     await resetLocalState();
     scheduleStart(1500);
     res.json({ ok: true });
@@ -396,7 +425,7 @@ app.post(`${BAILEYS_PREFIX}/logout`, authMiddleware, async (_req, res) => {
 app.post("/restart", authMiddleware, async (_req, res) => {
   try {
     await forceNewSession(1000);
-    res.json({ ok: true, message: "Sessão removida do Supabase. Um novo QR aparecerá em instantes." });
+    res.json({ ok: true, message: "Sessão removida. Um novo QR aparecerá em instantes." });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }
@@ -444,7 +473,7 @@ app.post("/send-audio", authMiddleware, async (req, res) => {
 app.post("/logout", authMiddleware, async (_req, res) => {
   try {
     await stopSocket({ logout: true });
-    await clearSupabaseAuthState();
+    await clearAuthState();
     await resetLocalState();
     scheduleStart(1500);
     res.json({ ok: true });
@@ -455,6 +484,7 @@ app.post("/logout", authMiddleware, async (_req, res) => {
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`[baileys] HTTP API listening on :${PORT}`);
+  startBackendPing();
   startSock().catch((error) => {
     console.error("[baileys] start failed:", error);
     scheduleStart(5000);
