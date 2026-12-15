@@ -63,6 +63,8 @@ let qrDataUri = null;
 let qrGeneratedAt = null;
 let connectionState = "close";
 let lastError = null;
+let lastDisconnectCode = null;
+let waVersion = null;
 let me = null;
 let reconnectAttempts = 0;
 let reconnectTimer = null;
@@ -103,6 +105,7 @@ async function startSock() {
   const { version } = await fetchLatestBaileysVersion().catch(() => ({
     version: [2, 3000, 1015901307],
   }));
+  waVersion = version;
 
   const currentSock = makeWASocket({
     version,
@@ -155,6 +158,7 @@ async function startSock() {
     if (connection !== "close") return;
 
     const code = lastDisconnect?.error?.output?.statusCode;
+    lastDisconnectCode = code ?? null;
     lastError = lastDisconnect?.error?.message || null;
     const loggedOut = code === DisconnectReason.loggedOut;
     const replaced = code === 440 || /replaced|conflict/i.test(lastError || "");
@@ -352,6 +356,9 @@ app.get(`${BAILEYS_PREFIX}/status`, authMiddleware, (_req, res) => {
     qr_available: !!qrDataUri,
     qr_expires_in_s: age !== null ? Math.max(0, 60 - Math.round(age / 1000)) : null,
     last_error: lastError,
+    last_disconnect_code: lastDisconnectCode,
+    wa_version: waVersion,
+    auth_storage: (process.env.AUTH_STORAGE || "file").toLowerCase(),
   });
 });
 app.get(`${BAILEYS_PREFIX}/qr`, authMiddleware, (_req, res) => {
