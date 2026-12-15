@@ -110,7 +110,8 @@ async function startSock() {
   const currentSock = makeWASocket({
     version,
     auth: auth.state,
-    browser: Browsers.appropriate("LegalFlow"),
+    // Perfil de navegador desktop reconhecido pelo WhatsApp (evita 401/428 antes do QR).
+    browser: Browsers.macOS("Google Chrome"),
     logger,
     syncFullHistory: false,
     markOnlineOnConnect: false,
@@ -360,6 +361,7 @@ app.get(`${BAILEYS_PREFIX}/status`, authMiddleware, (_req, res) => {
     wa_version: waVersion,
     auth_storage: (process.env.AUTH_STORAGE || "file").toLowerCase(),
     auth_dir: process.env.AUTH_DIR || "./auth_info",
+    pairing_phone_set: Boolean(PAIRING_PHONE),
   });
 });
 app.get(`${BAILEYS_PREFIX}/qr`, authMiddleware, (_req, res) => {
