@@ -54,7 +54,10 @@ function startBackendPing() {
   setInterval(ping, BACKEND_PING_MS);
 }
 // Optional international-format phone number, digits only. QR remains available if unset.
-const PAIRING_PHONE = String(process.env.BAILEYS_PAIRING_PHONE || "").replace(/\D/g, "");
+// Código de pareamento só se BAILEYS_PAIRING_MODE=true; o padrão é QR Code (o pareamento falhava com 401).
+const PAIRING_PHONE = process.env.BAILEYS_PAIRING_MODE === "true"
+  ? String(process.env.BAILEYS_PAIRING_PHONE || "").replace(/\D/g, "")
+  : "";
 
 const logger = pino({ level: "warn" });
 let sock = null;
